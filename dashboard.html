@@ -1,0 +1,413 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Pairs Trading — Interactive Dashboard</title>
+<script src="https://cdn.jsdelivr.net/npm/@stlite/mountable@0.73.0/build/stlite.js"></script>
+</head>
+<body>
+<div id="root"></div>
+<script>
+stlite.mount(
+  {
+    requirements: ["plotly", "scipy"],
+    entrypoint: "app.py",
+    files: {
+      "app.py": `
+import numpy as np
+import pandas as pd
+import streamlit as st
+import plotly.graph_objects as go
+from plotly.subplots import make_subplots
+from scipy import stats
+
+st.set_page_config(layout="wide")
+st.title("Statistical Arbitrage — Pairs Trading")
+st.caption("Browser demo — synthetic cointegrated pairs. All computation runs client-side in Pyodide.")
+
+# ── Sidebar ───────────────────────────────────────────────────────────────────
+with st.sidebar:
+    st.header("Pair Selection")
+    pair_name = st.selectbox("Select pair", [
+        "XOM / CVX  (Energy Majors)",
+        "NEE / SO   (Utility Pair)",
+        "XLF / KBE  (Financial ETFs)",
+    ])
+    st.markdown("---")
+    st.header("Signal Parameters")
+    entry_thr = st.slider("Entry z-score threshold", 1.0, 3.0, 2.0, 0.1)
+    exit_thr  = st.slider("Exit z-score threshold",  0.0, 1.5, 0.5, 0.1)
+    stop_thr  = st.slider("Stop-loss z-score",       2.5, 5.0, 3.5, 0.1)
+    cost_bps  = st.slider("Transaction cost (bps)",  0.0, 20.0, 5.0, 1.0)
+    st.markdown("---")
+    st.header("Kalman Filter")
+    delta = st.select_slider("State-noise delta",
+        options=[1e-5, 1e-4, 1e-3, 1e-2], value=1e-4,
+        format_func=lambda x: f"{x:.0e}")
+    show_kalman = st.toggle("Show Kalman vs OLS comparison", value=True)
+
+# ── Synthetic data generation ─────────────────────────────────────────────────
+PRESETS = {
+    "XOM / CVX  (Energy Majors)": dict(
+        kappa=0.055, mu=0.0, sigma=0.018, beta_true=1.15,
+        vol_b=0.015, drift_b=0.0002, n=1260, seed=42,
+        drift_kappa=0.0001,
+    ),
+    "NEE / SO   (Utility Pair)": dict(
+        kappa=0.035, mu=0.0, sigma=0.012, beta_true=0.85,
+        vol_b=0.010, drift_b=0.0001, n=1260, seed=7,
+        drift_kappa=0.00006,
+    ),
+    "XLF / KBE  (Financial ETFs)": dict(
+        kappa=0.070, mu=0.0, sigma=0.022, beta_true=1.30,
+        vol_b=0.018, drift_b=0.0003, n=1260, seed=123,
+        drift_kappa=0.0002,
+    ),
+}
+
+p = PRESETS[pair_name]
+rng = np.random.default_rng(p["seed"])
+
+n = p["n"]
+dates = pd.date_range("2019-01-02", periods=n, freq="B")
+
+# Price B: geometric random walk
+log_b = np.cumsum(rng.normal(p["drift_b"], p["vol_b"], n))
+price_b = 50.0 * np.exp(log_b)
+
+# Spread: OU process with slow kappa drift
+kappa_path = np.clip(p["kappa"] + np.cumsum(rng.normal(0, p["drift_kappa"], n)), 0.01, 0.25)
+spread = np.empty(n)
+spread[0] = 0.0
+for t in range(1, n):
+    spread[t] = (spread[t-1] + kappa_path[t]*(p["mu"] - spread[t-1])
+                 + p["sigma"] * rng.standard_normal())
+
+# Beta drifts slowly over time
+beta_drift = p["beta_true"] + 0.15 * np.sin(np.linspace(0, 2*np.pi, n)) + 0.05 * rng.standard_normal(n).cumsum() * 0.003
+price_a = np.exp(np.log(price_b) * beta_drift + spread + 0.3)
+
+prices_a = pd.Series(price_a, index=dates, name="A")
+prices_b = pd.Series(price_b, index=dates, name="B")
+
+# ── Static OLS hedge ratio ────────────────────────────────────────────────────
+log_a = np.log(prices_a.values)
+log_b_arr = np.log(prices_b.values)
+X = np.column_stack([log_b_arr, np.ones(n)])
+beta_ols, alpha_ols = np.linalg.lstsq(X, log_a, rcond=None)[0]
+spread_ols = log_a - beta_ols * log_b_arr - alpha_ols
+
+# ── Kalman filter hedge ratio ─────────────────────────────────────────────────
+W = delta / (1 - delta) * np.eye(2)
+vt = 1e-3
+theta = np.zeros(2)
+P = np.eye(2)
+betas_kf = np.empty(n)
+alphas_kf = np.empty(n)
+for i in range(n):
+    H = np.array([[log_b_arr[i], 1.0]])
+    P_pred = P + W
+    y_hat = float(H @ theta)
+    innov = log_a[i] - y_hat
+    S = float(H @ P_pred @ H.T) + vt
+    K = (P_pred @ H.T) / S
+    theta = theta + K.flatten() * innov
+    P = (np.eye(2) - K @ H) @ P_pred
+    betas_kf[i] = theta[0]
+    alphas_kf[i] = theta[1]
+
+spread_kf = log_a - betas_kf * log_b_arr - alphas_kf
+
+# ── Z-score (rolling 60-day) ──────────────────────────────────────────────────
+def rolling_zscore(s, window=60):
+    s = pd.Series(s)
+    mu = s.rolling(window, min_periods=window).mean()
+    sigma = s.rolling(window, min_periods=window).std()
+    return ((s - mu) / sigma).values
+
+z_ols = rolling_zscore(spread_ols)
+z_kf  = rolling_zscore(spread_kf)
+z = z_kf  # default to Kalman
+
+# ── OU parameter estimation (OLS on discretised SDE) ─────────────────────────
+def fit_ou(s):
+    s = pd.Series(s).dropna()
+    ds = s.diff().dropna()
+    s_lag = s.shift(1).dropna()
+    common = ds.index.intersection(s_lag.index)
+    X_ = np.column_stack([s_lag.loc[common].values, np.ones(len(common))])
+    y_ = ds.loc[common].values
+    coef, _, _, _ = np.linalg.lstsq(X_, y_, rcond=None)
+    b, a = coef[0], coef[1]
+    kappa = max(-b, 1e-8)
+    mu_est = -a / b if abs(b) > 1e-10 else 0.0
+    sigma_est = float(pd.Series(y_ - X_ @ coef).std())
+    hl = float(np.log(2) / kappa)
+    return kappa, mu_est, sigma_est, hl
+
+ou_kappa, ou_mu, ou_sigma, ou_hl = fit_ou(spread_kf)
+ou_kappa_ols, ou_mu_ols, ou_sigma_ols, ou_hl_ols = fit_ou(spread_ols)
+
+# ── Backtest ──────────────────────────────────────────────────────────────────
+def run_backtest(z_arr, s_arr, entry, exit_, stop, cost_bps_val):
+    pos = np.zeros(len(z_arr), dtype=int)
+    p_cur = 0
+    for i, zv in enumerate(z_arr):
+        if np.isnan(zv):
+            pos[i] = 0; continue
+        if p_cur == 0:
+            if zv < -entry:   p_cur = 1
+            elif zv > entry:  p_cur = -1
+        else:
+            if abs(zv) < exit_ or abs(zv) > stop:
+                p_cur = 0
+        pos[i] = p_cur
+
+    pos_s = pd.Series(pos)
+    s_s = pd.Series(s_arr)
+    ds = s_s.diff().fillna(0.0)
+    gross_pnl = pos_s.shift(1).fillna(0) * ds
+    tc = (pos_s.diff().fillna(0) != 0) & (pos_s != 0)
+    cost_series = tc.astype(float) * abs(s_s) * (cost_bps_val / 10000) * 2
+    net_pnl = gross_pnl - cost_series
+    denom = max(abs(np.nanmean(s_arr)), 1e-8)
+    equity = 1 + net_pnl.cumsum() / denom
+    equity = equity.clip(lower=0)
+
+    # Extract trades
+    trades_entry = []
+    trades_exit = []
+    trades_dir = []
+    in_trade = False
+    entry_i = 0
+    entry_dir = 0
+    for i in range(len(pos)):
+        if not in_trade and pos[i] != 0:
+            in_trade = True; entry_i = i; entry_dir = pos[i]
+        elif in_trade and pos[i] == 0:
+            trades_entry.append(entry_i)
+            trades_exit.append(i)
+            trades_dir.append(entry_dir)
+            in_trade = False
+
+    return equity.values, trades_entry, trades_exit, trades_dir
+
+equity, t_entry, t_exit, t_dir = run_backtest(z, spread_kf, entry_thr, exit_thr, stop_thr, cost_bps)
+
+# Performance metrics
+def sharpe(eq):
+    ret = np.diff(eq) / np.maximum(eq[:-1], 1e-8)
+    if ret.std() < 1e-10: return 0.0
+    return float(ret.mean() / ret.std() * np.sqrt(252))
+
+def max_dd(eq):
+    peak = np.maximum.accumulate(eq)
+    return float(np.min((eq - peak) / np.maximum(peak, 1e-8)))
+
+total_ret = float(equity[-1] - 1.0)
+sr = sharpe(equity)
+mdd = max_dd(equity)
+n_trades = len(t_entry)
+
+# Rolling EG p-value (approximated via ADF critical values)
+def rolling_halflife(s_arr, window=252):
+    hls = np.full(len(s_arr), np.nan)
+    for i in range(window, len(s_arr)):
+        sub = pd.Series(s_arr[i-window:i])
+        ds_ = sub.diff().dropna()
+        sl_ = sub.shift(1).dropna()
+        common_ = min(len(ds_), len(sl_))
+        X_ = np.column_stack([sl_.values[:common_], np.ones(common_)])
+        y_ = ds_.values[:common_]
+        try:
+            c, _, _, _ = np.linalg.lstsq(X_, y_, rcond=None)
+            kap = max(-c[0], 1e-8)
+            hls[i-1] = np.log(2)/kap
+        except Exception:
+            pass
+    return hls
+
+# ── Tabs ──────────────────────────────────────────────────────────────────────
+tab1, tab2, tab3, tab4 = st.tabs([
+    "Spread & Z-Score", "OU Process", "Kalman Filter", "Equity Curve"
+])
+
+# ── Tab 1: Spread & Z-Score ───────────────────────────────────────────────────
+with tab1:
+    fig = make_subplots(rows=3, cols=1, shared_xaxes=True,
+        row_heights=[0.35, 0.35, 0.30], vertical_spacing=0.06,
+        subplot_titles=["Log-Price Series", "Spread (log A − β·log B − α)", "Z-Score (60-day rolling)"])
+
+    tname_a = pair_name.split("/")[0].strip().split()[0]
+    tname_b = pair_name.split("/")[1].strip().split()[0]
+
+    fig.add_trace(go.Scatter(x=dates, y=np.log(prices_a.values), name=tname_a,
+        line=dict(color="#636EFA")), row=1, col=1)
+    fig.add_trace(go.Scatter(x=dates, y=np.log(prices_b.values), name=f"β·{tname_b}+α",
+        line=dict(color="#EF553B", dash="dot")), row=1, col=1)
+
+    fig.add_trace(go.Scatter(x=dates, y=spread_kf, name="Kalman spread",
+        line=dict(color="#00CC96")), row=2, col=1)
+    fig.add_hline(y=float(np.nanmean(spread_kf)), line_dash="dot", line_color="grey", row=2, col=1)
+
+    fig.add_trace(go.Scatter(x=dates, y=z, name="Z-score",
+        line=dict(color="#AB63FA")), row=3, col=1)
+    for lvl, col_, dash_ in [
+        (entry_thr, "#00CC96", "dash"), (-entry_thr, "#00CC96", "dash"),
+        (exit_thr, "#FFA15A", "dot"),   (-exit_thr, "#FFA15A", "dot"),
+    ]:
+        fig.add_hline(y=lvl, line_color=col_, line_dash=dash_, row=3, col=1)
+
+    fig.update_layout(height=600, template="plotly_dark",
+        legend=dict(orientation="h", y=1.02), margin=dict(t=80))
+    st.plotly_chart(fig, use_container_width=True)
+
+    c1, c2, c3, c4 = st.columns(4)
+    c1.metric("Kalman spread mean", f"{np.nanmean(spread_kf):.4f}")
+    c2.metric("Kalman spread std", f"{np.nanstd(spread_kf):.4f}")
+    c3.metric("OLS β", f"{beta_ols:.4f}")
+    c4.metric("Max |z|", f"{np.nanmax(np.abs(z)):.2f}")
+
+# ── Tab 2: OU Process ─────────────────────────────────────────────────────────
+with tab2:
+    c1, c2, c3, c4 = st.columns(4)
+    c1.metric("κ (mean-reversion speed)", f"{ou_kappa:.4f}")
+    c2.metric("μ (long-run mean)", f"{ou_mu:.4f}")
+    c3.metric("σ (spread volatility)", f"{ou_sigma:.4f}")
+    c4.metric("Half-life (days)", f"{ou_hl:.1f}")
+
+    st.markdown(r"""
+    The spread $S_t$ is modelled as an **Ornstein-Uhlenbeck process**:
+    $$dS_t = \\kappa(\\mu - S_t)\\,dt + \\sigma\\,dW_t$$
+    Parameters are estimated via OLS on the discretised form $\\Delta S_t = a + b S_{t-1} + \\varepsilon_t$,
+    giving $\\kappa = -b$, $\\mu = -a/b$, $\\sigma = \\text{std}(\\hat{\\varepsilon})$.
+    The **half-life** $= \\ln 2 / \\kappa$ is the expected time for the spread to revert
+    halfway to its long-run mean — the key parameter for sizing holding periods.
+    """)
+
+    # OU simulation
+    rng2 = np.random.default_rng(99)
+    sim = np.empty(n)
+    sim[0] = ou_mu
+    for t in range(1, n):
+        sim[t] = sim[t-1] + ou_kappa*(ou_mu - sim[t-1]) + ou_sigma*rng2.standard_normal()
+
+    fig2 = go.Figure()
+    fig2.add_trace(go.Scatter(x=list(range(n)), y=spread_kf, name="Actual spread",
+        line=dict(color="#636EFA")))
+    fig2.add_trace(go.Scatter(x=list(range(n)), y=sim, name="OU simulation (fitted params)",
+        line=dict(color="#EF553B", dash="dash")))
+    fig2.update_layout(title="Kalman Spread vs OU Simulation", height=350,
+        template="plotly_dark", legend=dict(orientation="h"))
+    st.plotly_chart(fig2, use_container_width=True)
+
+    st.markdown("**Autocorrelation function of the Kalman spread** (should decay exponentially for a stationary OU process):")
+    s_clean = pd.Series(spread_kf).dropna()
+    max_lag = 40
+    acf_vals = [s_clean.autocorr(lag=lag) for lag in range(max_lag+1)]
+    theory_acf = [np.exp(-ou_kappa * lag) for lag in range(max_lag+1)]
+
+    fig_acf = go.Figure()
+    fig_acf.add_trace(go.Bar(x=list(range(max_lag+1)), y=acf_vals,
+        name="Empirical ACF", marker_color="#636EFA"))
+    fig_acf.add_trace(go.Scatter(x=list(range(max_lag+1)), y=theory_acf,
+        name="Theoretical OU ACF", line=dict(color="#EF553B", dash="dash")))
+    fig_acf.update_layout(height=300, template="plotly_dark",
+        xaxis_title="Lag (days)", yaxis_title="Autocorrelation",
+        legend=dict(orientation="h"))
+    st.plotly_chart(fig_acf, use_container_width=True)
+
+# ── Tab 3: Kalman Filter ──────────────────────────────────────────────────────
+with tab3:
+    st.markdown(r"""
+    The **Kalman filter** replaces the static OLS hedge ratio with a time-varying estimate
+    that adapts as the cointegrating relationship drifts. The state is $\\theta_t = [\\beta_t, \\alpha_t]^\\top$
+    (hedge ratio and intercept), evolving as a random walk:
+    $$\\theta_t = \\theta_{t-1} + w_t, \\quad w_t \\sim \\mathcal{N}(0, W)$$
+    The observation equation is:
+    $$\\log(A_t) = [\\log(B_t),\\; 1]\\cdot\\theta_t + v_t, \\quad v_t \\sim \\mathcal{N}(0, V)$$
+    State noise $W = \\delta/(1-\\delta)\\cdot I$ — higher $\\delta$ allows faster drift.
+    """)
+
+    fig3 = make_subplots(rows=2, cols=1, shared_xaxes=True,
+        row_heights=[0.55, 0.45], vertical_spacing=0.08,
+        subplot_titles=["Hedge Ratio β over Time", "Kalman Spread vs OLS Spread"])
+
+    fig3.add_trace(go.Scatter(x=dates, y=betas_kf, name=f"Kalman β (δ={delta:.0e})",
+        line=dict(color="#636EFA")), row=1, col=1)
+    if show_kalman:
+        fig3.add_hline(y=beta_ols, line_dash="dash", line_color="#EF553B",
+            annotation_text=f"OLS β={beta_ols:.3f}", row=1, col=1)
+        fig3.add_trace(go.Scatter(x=dates, y=beta_drift, name="True β (synthetic)",
+            line=dict(color="#00CC96", dash="dot"), opacity=0.7), row=1, col=1)
+
+    fig3.add_trace(go.Scatter(x=dates, y=spread_kf, name="Kalman spread",
+        line=dict(color="#636EFA")), row=2, col=1)
+    fig3.add_trace(go.Scatter(x=dates, y=spread_ols, name="OLS spread",
+        line=dict(color="#EF553B", dash="dot")), row=2, col=1)
+
+    fig3.update_layout(height=580, template="plotly_dark",
+        legend=dict(orientation="h", y=1.02), margin=dict(t=80))
+    st.plotly_chart(fig3, use_container_width=True)
+
+    c1, c2, c3 = st.columns(3)
+    c1.metric("Kalman β (final)", f"{betas_kf[-1]:.4f}")
+    c2.metric("OLS β (static)", f"{beta_ols:.4f}")
+    c3.metric("Kalman spread std", f"{np.nanstd(spread_kf):.4f}",
+              delta=f"{np.nanstd(spread_kf) - np.nanstd(spread_ols):+.4f} vs OLS")
+
+# ── Tab 4: Equity Curve ───────────────────────────────────────────────────────
+with tab4:
+    fig4 = go.Figure()
+    fig4.add_trace(go.Scatter(x=dates, y=equity, name="Net equity",
+        line=dict(color="#00CC96")))
+
+    # Shade trades
+    for ei, xi, di in zip(t_entry, t_exit, t_dir):
+        col_ = "rgba(99,110,250,0.12)" if di > 0 else "rgba(239,85,59,0.12)"
+        fig4.add_vrect(x0=dates[ei], x1=dates[min(xi, len(dates)-1)],
+            fillcolor=col_, line_width=0)
+
+    fig4.add_hline(y=1.0, line_dash="dot", line_color="grey")
+    fig4.update_layout(title="Equity Curve (Kalman hedge, z-score signals)",
+        height=380, template="plotly_dark",
+        xaxis_title="Date", yaxis_title="NAV")
+    st.plotly_chart(fig4, use_container_width=True)
+
+    c1, c2, c3, c4, c5 = st.columns(5)
+    c1.metric("Total Return", f"{total_ret:.2%}")
+    c2.metric("Sharpe Ratio", f"{sr:.2f}")
+    c3.metric("Max Drawdown", f"{mdd:.2%}")
+    c4.metric("Trades", str(n_trades))
+    # Approximate win rate
+    if n_trades > 0:
+        wins = sum(1 for ei, xi in zip(t_entry, t_exit)
+                   if spread_kf[min(xi, len(spread_kf)-1)] - spread_kf[ei] > 0
+                   and t_dir[t_entry.index(ei)] > 0
+                   or spread_kf[ei] - spread_kf[min(xi, len(spread_kf)-1)] > 0
+                   and t_dir[t_entry.index(ei)] < 0)
+        c5.metric("Win Rate", f"{wins/n_trades:.1%}")
+    else:
+        c5.metric("Win Rate", "—")
+
+    # Rolling half-life chart
+    st.markdown("**Rolling half-life** (252-day window) — tracks cointegration stability over time:")
+    hl_series = rolling_halflife(spread_kf, window=252)
+    fig5 = go.Figure()
+    fig5.add_trace(go.Scatter(x=dates, y=hl_series, name="Rolling half-life",
+        line=dict(color="#FFA15A")))
+    fig5.add_hline(y=ou_hl, line_dash="dash", line_color="#636EFA",
+        annotation_text=f"Full-history HL={ou_hl:.1f}d")
+    fig5.update_layout(height=280, template="plotly_dark",
+        xaxis_title="Date", yaxis_title="Half-life (days)",
+        legend=dict(orientation="h"))
+    st.plotly_chart(fig5, use_container_width=True)
+`
+    }
+  },
+  document.getElementById("root")
+);
+</script>
+</body>
+</html>
